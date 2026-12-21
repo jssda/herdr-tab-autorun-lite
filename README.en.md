@@ -116,7 +116,8 @@ description = "new tab: pick agent"
 ```
 
 After `herdr config check` and `herdr server reload-config`, `prefix+t` opens the menu; picking an
-entry creates the tab and runs the choice inside it. Esc cancels without creating a tab.
+entry creates the tab and closes the popup immediately, while waiting for the prompt and launching
+the agent / command is handled by the `tab.created` event hook. Esc cancels without creating a tab.
 
 Define your own entries (omit `[[choices]]` to get the built-in hermes / opencode / plain shell).
 Fields you leave out are inherited from `[default]`: `mode`, `kind` and `ready_timeout_ms` always, and
@@ -153,7 +154,7 @@ confirm, Esc to cancel). To preview it without a popup:
 
 ```sh
 python3 autorun.py --pick --dry-run   # prints the selection, creates nothing
-python3 autorun.py --pick-exec        # really creates the tab and runs it
+python3 autorun.py --pick-exec        # really creates the tab; the event hook takes over
 ```
 
 `TAB_AUTORUN_PICKER=auto|builtin|fzf` overrides the config, but only for scripts you run yourself —
@@ -191,9 +192,10 @@ The subtle part: **characters written into a brand-new pane before its first pro
 swallowed**, so the script waits until `foreground_process_group_id == shell_pid`; otherwise the
 command silently disappears.
 
-The picker takes another path: `plugin_action` → popup pane → menu → `tab create --focus` → the new
-tab is recorded (so the event hook skips it instead of injecting the default agent as well) → wait
-for the prompt → run.
+The picker takes another path: `plugin_action` → popup pane → menu → write pending-choice →
+`tab create --focus` → the popup closes immediately; the `tab.created` event hook consumes
+pending-choice, waits for the prompt and runs the chosen entry (skipping rule matching and the
+initial-tab skip check).
 
 ## Known limits
 

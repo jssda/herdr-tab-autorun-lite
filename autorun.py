@@ -8,7 +8,8 @@
   python3 autorun.py --toggle    打开/关闭自动运行
 
 配置：$HERDR_PLUGIN_CONFIG_DIR/config.toml（首次运行自动生成）
-状态：$HERDR_PLUGIN_STATE_DIR/disabled（toggle 开关）、seen.txt（去重）
+状态：$HERDR_PLUGIN_STATE_DIR/disabled（toggle 开关）、seen.txt（去重）、
+      pending-choice.json（选择器选定后交给事件钩子的待执行项）
 """
 
 import fnmatch
@@ -166,6 +167,7 @@ def event_tab() -> dict:
 
 
 INITIAL_TAB_TTL = 120.0
+PENDING_CHOICE_TTL = 30.0
 
 
 def initial_tabs_file() -> Path:
@@ -401,46 +403,66 @@ def disabled_flag() -> Path:
     return STATE_DIR / "disabled"
 
 
-def own_file() -> Path:
+def pending_choice_file() -> Path:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    return STATE_DIR / "own-tabs.txt"
+    return STATE_DIR / "pending-choice.json"
 
 
-def mark_own(tab_id: str) -> None:
-    """记住本插件通过选择器新建的 tab，避免事件钩子再往里塞一遍默认 agent。"""
-    path = own_file()
-    now = time.time()
-    keep = []
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            parts = line.split()
-            if len(parts) == 2 and now - float(parts[1]) < 120:
-                keep.append(line)
-    keep.append(f"{tab_id} {now}")
-    path.write_text("\n".join(keep) + "\n", encoding="utf-8")
-
-
-def consume_own(tab_id: str) -> bool:
-    path = own_file()
-    if not path.exists():
-        return False
-    now = time.time()
-    keep, hit = [], False
-    for line in path.read_text(encoding="utf-8").splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
+def write_pending_choice(label: str) -> None:
+    """先落盘再建 tab，事件钩子无论多快触发都能读到。"""
+    path = pending_choice_file()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps({"label": label, "ts": time.time()}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    finally:
         try:
-            ts = float(parts[1])
-        except ValueError:
-            continue
-        if parts[0] == tab_id and now - ts < 120:
-            hit = True
-            continue
-        if now - ts < 120:
-            keep.append(line)
-    path.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
-    return hit
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def clear_pending_choice() -> None:
+    try:
+        pending_choice_file().unlink()
+    except FileNotFoundError:
+        pass
+
+
+def consume_pending_choice() -> dict | None:
+    """消费一次选择器结果；过期或损坏也删掉，避免影响后面的 tab。"""
+    path = pending_choice_file()
+    claim = path.with_name(f"{path.name}.{os.getpid()}.consume")
+    try:
+        os.replace(path, claim)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    try:
+        raw = claim.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    finally:
+        try:
+            claim.unlink()
+        except FileNotFoundError:
+            pass
+    try:
+        data = json.loads(raw)
+        label = str(data.get("label") or "").strip()
+        ts = float(data.get("ts"))
+    except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+        return None
+    if not label:
+        return None
+    if time.time() - ts > PENDING_CHOICE_TTL:
+        log("选择器留下的待执行选项已超过 30s，忽略")
+        return None
+    return {"label": label, "ts": ts}
 
 
 def choices(cfg: dict) -> list:
@@ -597,31 +619,20 @@ def deps_report() -> str:
 
 
 def do_new(cfg: dict, label: str) -> int:
-    """选择器选定之后：新建 tab 并在里面执行。"""
+    """选择器选定之后：记下选项并新建 tab，马上返回让弹窗关闭。"""
     row = next((c for c in choices(cfg) if c["label"] == label), None)
     if row is None:
         log(f"没有叫 {label!r} 的选项")
         return 1
-    created = herdr("tab", "create", "--focus")
-    pane = created.get("root_pane", {})
-    tab = created.get("tab", {})
-    pane_id, tab_id = pane.get("pane_id", ""), tab.get("tab_id", "")
-    mark_own(tab_id)
-    log(f"新建 {tab_id} → {label} (mode={row['mode']})")
-    if row["mode"] == "skip":
-        return 0
-    if not wait_shell_ready(pane_id, int(row.get("ready_timeout_ms") or 8000)):
-        log(f"{pane_id} 的 shell 在超时内没就绪，放弃")
-        return 0
+    write_pending_choice(label)
     try:
-        if row["mode"] == "agent":
-            start_agent(pane_id, {"kind": row["kind"] or "hermes",
-                                  "agent_args": row["agent_args"]})
-        else:
-            run_command(pane_id, row["command"])
-    except Exception as exc:
-        log(f"执行失败: {exc}")
-        return 1
+        created = herdr("tab", "create", "--focus")
+    except Exception:
+        clear_pending_choice()
+        raise
+    tab = created.get("tab", {})
+    tab_id = tab.get("tab_id", "")
+    log(f"已新建 {tab_id} → {label} (mode={row['mode']})，交给 tab.created 钩子执行")
     return 0
 
 
@@ -665,14 +676,6 @@ def main(argv: list[str]) -> int:
             return 1
         return do_new(cfg, argv[idx + 1])
 
-    if not doctor:
-        if not cfg.get("enabled", True):
-            log("配置里 enabled = false，跳过")
-            return 0
-        if disabled_flag().exists():
-            log("已通过 toggle 关闭，跳过")
-            return 0
-
     tab = target_tab(manual)
     tab_id, tab_label = tab.get("tab_id", ""), tab.get("label", "")
     workspace_id = tab.get("workspace_id", "")
@@ -684,12 +687,30 @@ def main(argv: list[str]) -> int:
         log("拿不到 tab_id，跳过")
         return 0
 
-    if not manual and skip_initial_workspace_tab(cfg, tab):
-        return 0
+    picker_choice = None
+    if not manual and not doctor:
+        pending = consume_pending_choice()
+        if pending is not None:
+            picker_choice = next(
+                (c for c in choices(cfg) if c["label"] == pending["label"]), None
+            )
+            if picker_choice is None:
+                log(f"选择器指定的选项 {pending['label']!r} 已不存在，改按规则处理")
+            else:
+                log(f"{tab_id} 由选择器指定 → {picker_choice['label']} "
+                    f"(mode={picker_choice['mode']})")
 
-    if not manual and consume_own(tab_id):
-        log(f"{tab_id} 是选择器刚建的 tab，事件钩子不再插手")
-        return 0
+    if picker_choice is None:
+        if not doctor:
+            if not cfg.get("enabled", True):
+                log("配置里 enabled = false，跳过")
+                return 0
+            if disabled_flag().exists():
+                log("已通过 toggle 关闭，跳过")
+                return 0
+
+        if not manual and skip_initial_workspace_tab(cfg, tab):
+            return 0
 
     pane = wait_root_pane(tab_id, workspace_id)
     if pane is None:
@@ -701,17 +722,22 @@ def main(argv: list[str]) -> int:
         log(f"{tab_id} 的 pane 已经跑着 agent={pane['agent']}，跳过")
         return 0
 
-    cwd = pane.get("cwd") or pane.get("foreground_cwd") or os.environ.get("HERDR_ACTIVE_PANE_CWD", "")
-    ctx = {
-        "cwd": cwd,
-        "repo_name": repo_name_of(cwd) if cwd else "",
-        "workspace_label": workspace_label_of(workspace_id or pane.get("workspace_id", "")),
-        "tab_label": tab_label,
-    }
-    warn_repo_rules(cfg, ctx)
-    run, origin = resolve_run(cfg, ctx)
-    mode = str(run.get("mode") or "skip")
-    log(f"{tab_id} 匹配 {origin} → mode={mode} cwd={cwd} repo={ctx['repo_name']}")
+    if picker_choice is not None:
+        # 保留旧 do_new 的 agent 命名方式，别让菜单 label 变成 agent name
+        run = {k: v for k, v in picker_choice.items() if k != "label"}
+        mode = str(run.get("mode") or "skip")
+    else:
+        cwd = pane.get("cwd") or pane.get("foreground_cwd") or os.environ.get("HERDR_ACTIVE_PANE_CWD", "")
+        ctx = {
+            "cwd": cwd,
+            "repo_name": repo_name_of(cwd) if cwd else "",
+            "workspace_label": workspace_label_of(workspace_id or pane.get("workspace_id", "")),
+            "tab_label": tab_label,
+        }
+        warn_repo_rules(cfg, ctx)
+        run, origin = resolve_run(cfg, ctx)
+        mode = str(run.get("mode") or "skip")
+        log(f"{tab_id} 匹配 {origin} → mode={mode} cwd={cwd} repo={ctx['repo_name']}")
 
     if doctor:
         log(f"上下文: {json.dumps(ctx, ensure_ascii=False)}")

@@ -114,7 +114,8 @@ description = "新建 tab 并选择执行哪个 agent"
 ```
 
 `herdr config check` + `herdr server reload-config` 之后按 `prefix+t` 就会弹出选择菜单，
-选中后新建 tab 并在里面执行；Esc 取消，不建 tab。
+选中后新建 tab 并立刻关掉弹窗，等提示符就绪、起 agent / 跑命令交给 `tab.created` 事件钩子完成；
+Esc 取消，不建 tab。
 
 选项自己定（不写则用内置的 hermes / opencode / 裸 shell）。选项里没写的字段从 `[default]` 继承——
 `mode` / `kind` / `ready_timeout_ms` 都继承，`agent_args` 只在**和 `[default]` 同一个 kind** 时继承
@@ -149,7 +150,7 @@ mode = "skip"
 
 ```sh
 python3 autorun.py --pick --dry-run   # 选中只打印，不建 tab
-python3 autorun.py --pick-exec        # 选中就真的建 tab 并执行
+python3 autorun.py --pick-exec        # 选中就真的建 tab，由事件钩子接手执行
 ```
 
 环境变量 `TAB_AUTORUN_PICKER=auto|builtin|fzf` 优先级高于配置，但它只影响**你自己直接运行**的脚本——
@@ -186,8 +187,9 @@ tab.created 事件 ──► herdr 运行 autorun.py --event
 关键点：**新 pane 的首个提示符出来之前写进去的字符会被吞掉**，所以必须先确认
 `foreground_process_group_id == shell_pid`，否则命令会静默丢失。
 
-选择器走另一条路：`plugin_action` → popup pane → 菜单 → `tab create --focus` → 记下新 tab
-（事件钩子跳过它，避免再塞一个默认 agent）→ 等提示符 → 执行。
+选择器走另一条路：`plugin_action` → popup pane → 菜单 → 写 pending-choice → `tab create --focus`
+→ 弹窗立刻关闭；`tab.created` 事件钩子消费 pending-choice，按所选条目等提示符并执行
+（跳过目录规则和初始 tab 跳过逻辑）。
 
 ## 已知边界
 
